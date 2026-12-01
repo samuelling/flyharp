@@ -10,7 +10,11 @@
      button.onclick = () => dialog.append(hands.panel());   // optional built-in panel: start, join, invite, switch off
 
    A page opened with ?room=<code> joins that room by itself. See SPEC.md for the messages.
-   No key is needed. */
+   No key is needed.
+
+   Same computer, same website: apps in the same room in tabs of one browser, on one site, also reach each other
+   directly through the browser (a BroadcastChannel), skipping the relay. That lane is instant and costs the relay
+   nothing; everyone else is still reached through the relay. create({ local: false }) turns it off. */
 (function (root) {
   'use strict';
   var VERSION = 1;
@@ -98,6 +102,9 @@
     var peers = new Map(), listeners = {}, allow = opts.allow !== false, offset = 0, rtt = null;
     var ramps = new Map(), base = new Map(), sent = {}, sendAll = true, pings = {}, pingN = 0, lastError = '';
     var canBatch = false, outbox = [], flushing = false, last = new Map(), why = '';
+    // the local lane: peers in this room open in this browser, on this website, reached without the relay
+    var LANE = opts.local !== false && typeof root.BroadcastChannel === 'function';
+    var lane = null, local = new Set(), laneSent = {}, laneTimer = 0, laneHz = opts.localHz || 60;
 
     function emit(ev, a, b) { (listeners[ev] || []).slice().forEach(function (fn) { try { fn(a, b); } catch (err) { if (root.console) root.console.error(err); } }); }
     function on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); return function () { listeners[ev] = (listeners[ev] || []).filter(function (f) { return f !== fn; }); }; }
@@ -113,7 +120,7 @@
       if (q.length === 1 || !canBatch) { q.forEach(raw); return; }
       for (var i = 0; i < q.length; i += 32) raw(q.length - i === 1 ? q[i] : { t: 'batch', m: q.slice(i, i + 32) });
     }
-    function send(obj) {
+    function sendRelay(obj) {
       if (!ws || ws.readyState !== 1) return false;
       if (obj.t === 'set' || obj.t === 'mod' || obj.t === 'ramp' || obj.t === 'state') {
         outbox.push(obj);
@@ -121,6 +128,18 @@
         return true;
       }
       return raw(obj);
+    }
+    // does anyone this message is for sit beyond the local lane?
+    function farAway(to) {
+      var far = false;
+      peers.forEach(function (q) { if (!local.has(q.id) && (!to || to === q.id || to === 'app:' + q.app)) far = true; });
+      return far;
+    }
+    function send(obj) {
+      var to = obj.to, ok = false;
+      if (local.size && (!to || local.has(to) || to.indexOf('app:') === 0)) ok = lanePost(obj) || ok;
+      if (!to || !local.has(to)) { if (farAway(to) || !peers.size) ok = sendRelay(obj) || ok; }
+      return ok;
     }
     // the same value to the same control, again within a few seconds, is not worth a frame
     function changed(to, p, t, v) {
@@ -170,23 +189,78 @@
       })();
     }
 
+    // ---- the local lane ----
+    function lanePost(obj) {
+      if (!lane || !id) return false;
+      var m = {}; for (var k in obj) m[k] = obj[k];
+      m.from = id;
+      try { lane.postMessage(m); return true; } catch (err) { return false; }
+    }
+    function laneOpen() {
+      laneClose();
+      if (!LANE || !room || !id) return;
+      try { lane = new root.BroadcastChannel('invisible-hands/' + room); } catch (err) { lane = null; return; }
+      lane.onmessage = function (ev) { onLane(ev.data); };
+      lanePost({ t: 'here', app: app, name: name, ask: true });
+      clearInterval(laneTimer); laneTimer = setInterval(publishLocal, Math.round(1000 / laneHz));
+    }
+    function laneClose() {
+      clearInterval(laneTimer);
+      if (lane) { lanePost({ t: 'gone' }); try { lane.close(); } catch (err) {} lane = null; }
+      laneSent = {};
+      if (local.size) { local.clear(); emit('peers', api.peers); }
+    }
+    function onLane(m) {
+      if (!m || typeof m !== 'object' || typeof m.from !== 'string' || m.from === id) return;
+      if (m.t === 'here') {
+        var fresh = !local.has(m.from);
+        local.add(m.from);
+        if (!peers.has(m.from)) peers.set(m.from, { id: m.from, app: String(m.app || '').slice(0, 64), name: String(m.name || '').slice(0, 64), params: [], outs: [], state: {} });
+        if (m.ask) lanePost({ t: 'here', app: app, name: name });
+        if (fresh) { describe(m.from); laneSent = {}; emit('peers', api.peers); }
+        return;
+      }
+      if (m.t === 'gone') { if (local.delete(m.from)) emit('peers', api.peers); return; }
+      if (!local.has(m.from)) return;
+      if (m.to && m.to !== id && m.to !== 'app:' + app) return;   // for someone else in this browser
+      handle(m);
+    }
+    // outputs over the lane: as often as the screen draws, so a hand on a control moves the other tab at once
+    function publishLocal() {
+      if (status !== 'on' || !local.size || !outs.length) return;
+      var o = {}, n = 0;
+      outs.forEach(function (q) { var v = read(q); if (laneSent[q.id] === undefined || Math.abs(v - laneSent[q.id]) > 0.0005) { o[q.id] = r4(v); laneSent[q.id] = v; n++; } });
+      if (n) lanePost({ t: 'state', outs: o });
+    }
+
     function onMessage(ev) {
       var m; try { m = JSON.parse(ev.data); } catch (err) { return; }
       if (!m || typeof m !== 'object') return;
+      // from a peer on the local lane: its moves and outputs already came that way
+      if (m.from && local.has(m.from) && (m.t === 'set' || m.t === 'mod' || m.t === 'ramp' || m.t === 'state' || m.t === 'describe')) return;
+      handle(m);
+    }
+    function handle(m) {
       var peer = m.from ? peers.get(m.from) : null, p;
       switch (m.t) {
         case 'welcome':
           id = m.id; offset = (+m.now || Date.now()) - Date.now(); tries = 0; lastError = ''; canBatch = !!m.batch; last.clear();
           peers.clear();
           (m.peers || []).forEach(function (q) { peers.set(q.id, { id: q.id, app: q.app, name: q.name, params: [], outs: [], state: {} }); });
-          setStatus('on'); describe(); emit('peers', api.peers);
+          setStatus('on'); describe(); emit('peers', api.peers); laneOpen();
           // three pings to learn the relay's clock, then one every five minutes: clocks drift slowly
           ping(); setTimeout(ping, 1500); setTimeout(ping, 4000);
           break;
         case 'join':
-          if (m.peer && m.peer.id) { peers.set(m.peer.id, { id: m.peer.id, app: m.peer.app, name: m.peer.name, params: [], outs: [], state: {} }); describe(m.peer.id); sendAll = true; last.clear(); emit('peers', api.peers); }
+          if (m.peer && m.peer.id) {
+            var known = peers.get(m.peer.id);   // the local lane may have introduced it already
+            peers.set(m.peer.id, { id: m.peer.id, app: m.peer.app, name: m.peer.name, params: known ? known.params : [], outs: known ? known.outs : [], state: known ? known.state : {} });
+            if (!local.has(m.peer.id)) describe(m.peer.id);
+            sendAll = true; last.clear(); emit('peers', api.peers);
+          }
           break;
         case 'leave':
+          local.delete(m.id);
           if (peers.delete(m.id)) emit('peers', api.peers);
           break;
         case 'describe':
@@ -219,12 +293,12 @@
 
     // ---- what goes out by itself: this app's own outputs, a few times a second, only when they change ----
     function publish() {
-      if (status !== 'on' || !peers.size || !outs.length) return;
+      if (status !== 'on' || !outs.length || !farAway()) return;
       // everything when someone new arrives, otherwise only what moved
       var all = sendAll, o = {}, n = 0;
       outs.forEach(function (q) { var v = read(q); if (all || sent[q.id] === undefined || Math.abs(v - sent[q.id]) > 0.002) { o[q.id] = r4(v); sent[q.id] = v; n++; } });
       sendAll = false;
-      if (n) send({ t: 'state', outs: o });
+      if (n) sendRelay({ t: 'state', outs: o });
     }
 
     // ---- the connection ----
@@ -239,7 +313,7 @@
       sock.onmessage = onMessage;
       sock.onclose = function (ev) {
         if (ws !== sock) return;
-        ws = null; id = null; outbox = [];
+        ws = null; outbox = []; laneClose(); id = null;
         if (peers.size) { peers.clear(); emit('peers', api.peers); }
         if (!wanted) { setStatus('off'); return; }
         var code = ev && ev.code;
@@ -268,6 +342,7 @@
     function leave() {
       wanted = false; clearTimeout(retryTimer); clearInterval(pingTimer); clearInterval(stateTimer);
       ramps.forEach(function (r) { clearTimeout(r.timer); }); ramps.clear(); base.clear(); sent = {}; outbox = []; last.clear();
+      laneClose();
       var s = ws; ws = null; id = null; room = null;
       if (s) { try { s.close(1000, 'bye'); } catch (err) {} }
       if (peers.size) { peers.clear(); emit('peers', api.peers); }
@@ -315,7 +390,7 @@
           }
           var list = el('ul', 'ih-peers');
           if (!peers.size) list.appendChild(el('li', 'ih-note', status === 'on' ? 'Nobody else is here yet. Send them the invite link.' : ''));
-          peers.forEach(function (p) { list.appendChild(el('li', '', p.name + ' · ' + p.params.length + (p.params.length === 1 ? ' control' : ' controls'))); });
+          peers.forEach(function (p) { list.appendChild(el('li', '', p.name + ' · ' + p.params.length + (p.params.length === 1 ? ' control' : ' controls') + (local.has(p.id) ? ' · this computer, direct' : ''))); });
           box.appendChild(list);
         } else {
           var r4 = el('div', 'ih-row'), start = el('button', '', 'Start a room'); start.type = 'button';
@@ -387,6 +462,7 @@
       get peers() { return Array.from(peers.values()); },
       get allow() { return allow; }, set allow(v) { allow = !!v; if (!allow) { ramps.forEach(function (r) { clearTimeout(r.timer); }); ramps.clear(); } emit('allow', allow); },
       get latency() { return rtt === null ? null : Math.round(rtt / 2); },
+      isLocal: function (peer) { return local.has(target(peer)); },   // on the local lane: instant, and free
       on: on, join: join, leave: leave, makeCode: makeCode, inviteUrl: inviteUrl, panel: panel, tag: tag, badge: badge,
       newRoom: function () { var c = makeCode(); join(c); return c; },
       describe: function () { describe(); },                        // call again if your controls change
